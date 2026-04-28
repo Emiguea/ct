@@ -1,0 +1,290 @@
+import time
+import numpy as np
+from pathlib import Path
+from typing import Optional, Dict, Any, Tuple
+import torch
+
+from models.dncnn import DnCNNInference
+from utils.preprocessing import (
+    ImageLoader,
+    TraditionalFilters,
+    ImagePreprocessor,
+    ImageComparator,
+    numpy_to_torch,
+    torch_to_numpy
+)
+from utils.helpers import (
+    calculate_image_metrics,
+    generate_output_filename,
+    AdaptiveNoiseEstimator,
+    setup_logger
+)
+from utils.database import DatabaseManager, ProcessingMethod
+
+
+logger = setup_logger("ct_denoiser")
+
+
+class DenoisingPipeline:
+    def __init__(
+        self,
+        model_path: Optional[str] = None,
+        device: str = "cuda",
+        db_path: Optional[str] = None
+    ):
+        self.model_path = model_path
+        self.device = device
+        
+        self.denoiser: Optional[DnCNNInference] = None
+        self.db_manager: Optional[DatabaseManager] = None
+        
+        if db_path:
+            self.db_manager = DatabaseManager(db_path)
+        
+        self._init_model()
+    
+    def _init_model(self):
+        try:
+            self.denoiser = DnCNNInference(
+                model_path=self.model_path,
+                device=self.device
+            )
+            logger.info(f"DnCNN model initialized on {self.device}")
+        except Exception as e:
+            logger.warning(f"Failed to initialize DnCNN model: {e}")
+            logger.warning("Traditional methods will still be available")
+    
+    def process_image(
+        self,
+        input_path: str,
+        method: str = "dncnn",
+        apply_sharpen: bool = False,
+        sharpen_amount: float = 1.5,
+        apply_clahe: bool = False,
+        clahe_clip_limit: float = 2.0,
+        save_output: bool = True,
+        output_dir: Optional[str] = None,
+        reference_image_path: Optional[str] = None,
+        **kwargs
+    ) -> Dict[str, Any]:
+        start_time = time.time()
+        
+        logger.info(f"Processing image: {input_path}")
+        logger.info(f"Method: {method}")
+        
+        image = ImageLoader.load_image(input_path, grayscale=True)
+        input_shape = image.shape
+        logger.info(f"Input image shape: {input_shape}")
+        
+        noise_level = AdaptiveNoiseEstimator.estimate_noise_level(image)
+        logger.info(f"Estimated noise level: {noise_level:.2f}")
+        
+        preprocessed = image.copy()
+        if apply_clahe:
+            preprocessed = ImagePreprocessor.clahe(
+                preprocessed,
+                clip_limit=clahe_clip_limit
+            )
+        
+        if method == "dncnn":
+            denoised, metrics = self._denoise_dncnn(preprocessed, **kwargs)
+        elif method == "gaussian":
+            denoised = TraditionalFilters.gaussian_filter(
+                preprocessed,
+                kernel_size=kwargs.get('kernel_size', 5),
+                sigma=kwargs.get('sigma', 0)
+            )
+            metrics = {'method': 'gaussian'}
+        elif method == "median":
+            denoised = TraditionalFilters.median_filter(
+                preprocessed,
+                kernel_size=kwargs.get('kernel_size', 5)
+            )
+            metrics = {'method': 'median'}
+        elif method == "bilateral":
+            denoised = TraditionalFilters.bilateral_filter(
+                preprocessed,
+                d=kwargs.get('d', 9),
+                sigma_color=kwargs.get('sigma_color', 75),
+                sigma_space=kwargs.get('sigma_space', 75)
+            )
+            metrics = {'method': 'bilateral'}
+        elif method == "nlm":
+            denoised = TraditionalFilters.non_local_means(
+                preprocessed,
+                h=kwargs.get('h', 10),
+                template_window_size=kwargs.get('template_window_size', 7),
+                search_window_size=kwargs.get('search_window_size', 21)
+            )
+            metrics = {'method': 'nlm'}
+        else:
+            raise ValueError(f"Unknown method: {method}")
+        
+        if apply_sharpen:
+            denoised = ImagePreprocessor.unsharp_mask(
+                denoised,
+                amount=sharpen_amount
+            )
+        
+        processing_time = time.time() - start_time
+        logger.info(f"Processing time: {processing_time:.3f}s")
+        
+        quality_metrics = None
+        if reference_image_path:
+            try:
+                reference = ImageLoader.load_image(reference_image_path, grayscale=True)
+                if reference.shape == denoised.shape:
+                    quality_metrics = calculate_image_metrics(reference, denoised)
+                    logger.info(f"PSNR: {quality_metrics['psnr']:.2f} dB")
+                    logger.info(f"SSIM: {quality_metrics['ssim']:.4f}")
+            except Exception as e:
+                logger.warning(f"Failed to calculate quality metrics: {e}")
+        
+        output_path = None
+        comparison_path = None
+        
+        if save_output and output_dir:
+            output_dir_path = Path(output_dir)
+            output_dir_path.mkdir(parents=True, exist_ok=True)
+            
+            output_filename = generate_output_filename(
+                input_path, suffix=f"{method}_denoised")
+            output_path = str(output_dir_path / Path(output_filename).name)
+            ImageLoader.save_image(output_path, denoised)
+            logger.info(f"Saved output to: {output_path}")
+            
+            comparison = ImageComparator.create_side_by_side(
+                image, denoised,
+                labels=("Original", f"Denoised ({method.upper()})")
+            )
+            comparison_filename = generate_output_filename(
+                input_path, suffix=f"{method}_comparison")
+            comparison_path = str(output_dir_path / Path(comparison_filename).name)
+            ImageLoader.save_image(comparison_path, comparison)
+            logger.info(f"Saved comparison to: {comparison_path}")
+        
+        parameters = {
+            'method': method,
+            'apply_sharpen': apply_sharpen,
+            'sharpen_amount': sharpen_amount,
+            'apply_clahe': apply_clahe,
+            'clahe_clip_limit': clahe_clip_limit,
+            'noise_level': noise_level,
+            **kwargs
+        }
+        
+        if self.db_manager:
+            record_id = self.db_manager.add_record(
+                input_path=input_path,
+                method=method,
+                parameters=parameters,
+                input_shape=input_shape,
+                output_shape=denoised.shape,
+                processing_time=processing_time,
+                output_path=output_path,
+                comparison_path=comparison_path
+            )
+            logger.info(f"Saved record to database: ID {record_id}")
+        
+        result = {
+            'original': image,
+            'denoised': denoised,
+            'input_path': input_path,
+            'output_path': output_path,
+            'comparison_path': comparison_path,
+            'method': method,
+            'parameters': parameters,
+            'input_shape': input_shape,
+            'output_shape': denoised.shape,
+            'processing_time': processing_time,
+            'noise_level': noise_level,
+            'metrics': metrics,
+            'quality_metrics': quality_metrics
+        }
+        
+        return result
+    
+    def _denoise_dncnn(
+        self,
+        image: np.ndarray,
+        use_padding: bool = True,
+        **kwargs
+    ) -> Tuple[np.ndarray, Dict[str, Any]]:
+        if self.denoiser is None:
+            raise RuntimeError("DnCNN model is not initialized")
+        
+        torch_image = numpy_to_torch(image)
+        
+        if use_padding:
+            output, metrics = self.denoiser.denoise_with_padding(torch_image)
+        else:
+            output, metrics = self.denoiser.denoise(torch_image)
+        
+        denoised_np = torch_to_numpy(output)
+        
+        return denoised_np, metrics
+    
+    def compare_methods(
+        self,
+        input_path: str,
+        methods: list = None,
+        output_dir: Optional[str] = None,
+        **kwargs
+    ) -> Dict[str, Dict[str, Any]]:
+        if methods is None:
+            methods = ['dncnn', 'gaussian', 'median', 'bilateral', 'nlm']
+        
+        results = {}
+        
+        for method in methods:
+            try:
+                logger.info(f"Comparing method: {method}")
+                result = self.process_image(
+                    input_path=input_path,
+                    method=method,
+                    save_output=False,
+                    output_dir=output_dir,
+                    **kwargs
+                )
+                results[method] = result
+            except Exception as e:
+                logger.error(f"Error with method {method}: {e}")
+                results[method] = {'error': str(e)}
+        
+        return results
+    
+    def get_processing_history(
+        self,
+        limit: int = 100,
+        method: Optional[str] = None
+    ) -> list:
+        if self.db_manager is None:
+            logger.warning("Database not initialized")
+            return []
+        
+        records = self.db_manager.get_all_records(limit=limit, method=method)
+        
+        return [
+            {
+                'id': r.id,
+                'input_path': r.input_path,
+                'output_path': r.output_path,
+                'method': r.method,
+                'parameters': r.parameters,
+                'processing_time': r.processing_time,
+                'created_at': r.created_at
+            }
+            for r in records
+        ]
+    
+    def load_parameters_from_history(self, record_id: int) -> Optional[Dict[str, Any]]:
+        if self.db_manager is None:
+            logger.warning("Database not initialized")
+            return None
+        
+        record = self.db_manager.get_record(record_id)
+        if record is None:
+            logger.warning(f"Record not found: {record_id}")
+            return None
+        
+        return record.parameters
