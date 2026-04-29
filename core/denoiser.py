@@ -72,9 +72,12 @@ class DenoisingPipeline:
         logger.info(f"Processing image: {input_path}")
         logger.info(f"Method: {method}")
         
-        image = ImageLoader.load_image(input_path, grayscale=True)
+        load_result = ImageLoader.load_image(input_path, grayscale=True)
+        image = load_result.image
         input_shape = image.shape
         logger.info(f"Input image shape: {input_shape}")
+        if load_result.is_dicom:
+            logger.info("Input is a DICOM file")
         
         noise_level = AdaptiveNoiseEstimator.estimate_noise_level(image)
         logger.info(f"Estimated noise level: {noise_level:.2f}")
@@ -132,7 +135,8 @@ class DenoisingPipeline:
         quality_metrics = None
         if reference_image_path:
             try:
-                reference = ImageLoader.load_image(reference_image_path, grayscale=True)
+                ref_result = ImageLoader.load_image(reference_image_path, grayscale=True)
+                reference = ref_result.image
                 if reference.shape == denoised.shape:
                     quality_metrics = calculate_image_metrics(reference, denoised)
                     logger.info(f"PSNR: {quality_metrics['psnr']:.2f} dB")

@@ -11,7 +11,11 @@ from tkinter import filedialog, messagebox, ttk
 
 from config.config import config
 from core.denoiser import DenoisingPipeline
-from utils.preprocessing import ImageLoader, ImageComparator
+from utils.preprocessing import (
+    ImageLoader, 
+    ImageComparator,
+    DICOMMetadata
+)
 from utils.helpers import setup_logger
 
 
@@ -30,6 +34,8 @@ class CTImageDenoiserApp:
         self.denoised_image: Optional[np.ndarray] = None
         self.comparison_image: Optional[np.ndarray] = None
         self.current_result: Optional[Dict[str, Any]] = None
+        self.current_dicom_metadata: Optional[DICOMMetadata] = None
+        self.current_is_dicom: bool = False
         
         self.pipeline = DenoisingPipeline(
             model_path=config.model.model_path,
@@ -85,6 +91,8 @@ class CTImageDenoiserApp:
         view_menu.add_command(label="原图", command=lambda: self._show_view('original'))
         view_menu.add_command(label="去噪结果", command=lambda: self._show_view('denoised'))
         view_menu.add_command(label="分屏对比", command=lambda: self._show_view('comparison'))
+        view_menu.add_separator()
+        view_menu.add_command(label="查看 DICOM 元数据", command=self._show_dicom_metadata)
         
         history_menu = tk.Menu(menubar, tearoff=0)
         menubar.add_cascade(label="历史记录", menu=history_menu)
@@ -349,23 +357,43 @@ class CTImageDenoiserApp:
         
         if file_path:
             try:
-                self.original_image = ImageLoader.load_image(file_path, grayscale=True)
+                load_result = ImageLoader.load_image(file_path, grayscale=True)
+                self.original_image = load_result.image
                 self.current_image_path = file_path
                 self.denoised_image = None
                 self.comparison_image = None
                 self.current_result = None
+                self.current_dicom_metadata = load_result.metadata
+                self.current_is_dicom = load_result.is_dicom
                 
                 file_info = Path(file_path)
-                self.file_info_label.configure(
-                    text=f"文件: {file_info.name}\n"
-                         f"尺寸: {self.original_image.shape[1]}x{self.original_image.shape[0]}"
-                )
+                info_text = f"文件: {file_info.name}\n"
+                info_text += f"尺寸: {self.original_image.shape[1]}x{self.original_image.shape[0]}"
+                
+                if self.current_is_dicom:
+                    info_text += "\n类型: DICOM 医学影像"
+                    
+                    if self.current_dicom_metadata:
+                        if self.current_dicom_metadata.modality:
+                            info_text += f"\n检查类型: {self.current_dicom_metadata.modality}"
+                
+                self.file_info_label.configure(text=info_text)
                 
                 self.view_var.set("original")
                 self._show_image(self.original_image)
                 
                 self._append_info(f"已加载影像: {file_info.name}")
                 self._append_info(f"尺寸: {self.original_image.shape[1]}x{self.original_image.shape[0]}")
+                
+                if self.current_is_dicom:
+                    self._append_info(f"类型: DICOM 医学影像")
+                    if self.current_dicom_metadata:
+                        if self.current_dicom_metadata.modality:
+                            self._append_info(f"检查类型: {self.current_dicom_metadata.modality}")
+                        if self.current_dicom_metadata.body_part_examined:
+                            self._append_info(f"检查部位: {self.current_dicom_metadata.body_part_examined}")
+                        if self.current_dicom_metadata.patient_name:
+                            self._append_info(f"患者姓名: {self.current_dicom_metadata.patient_name}")
                 
             except Exception as e:
                 messagebox.showerror("错误", f"加载影像失败: {str(e)}")
@@ -697,6 +725,113 @@ class CTImageDenoiserApp:
                 history_window.destroy()
         
         ttk.Button(history_window, text="加载选中的参数", command=on_select).pack(pady=10)
+    
+    def _show_dicom_metadata(self):
+        if not self.current_is_dicom:
+            messagebox.showinfo("提示", "当前加载的不是 DICOM 文件")
+            return
+        
+        if self.current_dicom_metadata is None:
+            messagebox.showinfo("提示", "没有可用的 DICOM 元数据")
+            return
+        
+        metadata_window = tk.Toplevel(self.root)
+        metadata_window.title("DICOM 元数据")
+        metadata_window.geometry("600x500")
+        metadata_window.minsize(500, 400)
+        
+        main_frame = ttk.Frame(metadata_window, padding="10")
+        main_frame.pack(fill=tk.BOTH, expand=True)
+        
+        ttk.Label(main_frame, text="DICOM 影像元数据", 
+                 font=('Arial', 14, 'bold')).pack(pady=(0, 10))
+        
+        notebook = ttk.Notebook(main_frame)
+        notebook.pack(fill=tk.BOTH, expand=True)
+        
+        summary_frame = ttk.Frame(notebook, padding="10")
+        notebook.add(summary_frame, text="摘要信息")
+        
+        summary_text = tk.Text(summary_frame, wrap=tk.WORD, font=('Consolas', 10))
+        summary_text.pack(fill=tk.BOTH, expand=True)
+        
+        summary_content = self.current_dicom_metadata.get_summary()
+        if summary_content:
+            summary_text.insert(tk.END, summary_content)
+        else:
+            summary_text.insert(tk.END, "没有可用的摘要信息")
+        
+        summary_text.configure(state=tk.DISABLED)
+        
+        detail_frame = ttk.Frame(notebook, padding="10")
+        notebook.add(detail_frame, text="详细信息")
+        
+        detail_text = tk.Text(detail_frame, wrap=tk.WORD, font=('Consolas', 10))
+        detail_scrollbar = ttk.Scrollbar(detail_frame, orient=tk.VERTICAL, command=detail_text.yview)
+        detail_text.configure(yscrollcommand=detail_scrollbar.set)
+        
+        detail_text.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        detail_scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+        
+        metadata_dict = self.current_dicom_metadata.to_dict()
+        
+        detail_lines = []
+        detail_lines.append("=" * 50)
+        detail_lines.append("患者信息")
+        detail_lines.append("=" * 50)
+        patient_keys = ['patient_id', 'patient_name', 'patient_age', 'patient_sex']
+        for key in patient_keys:
+            if key in metadata_dict:
+                label = key.replace('_', ' ').title()
+                detail_lines.append(f"{label}: {metadata_dict[key]}")
+        
+        detail_lines.append("")
+        detail_lines.append("=" * 50)
+        detail_lines.append("检查信息")
+        detail_lines.append("=" * 50)
+        study_keys = ['modality', 'body_part_examined', 'study_description', 
+                      'study_date', 'study_time', 'series_description', 'series_number']
+        for key in study_keys:
+            if key in metadata_dict:
+                label = key.replace('_', ' ').title()
+                detail_lines.append(f"{label}: {metadata_dict[key]}")
+        
+        detail_lines.append("")
+        detail_lines.append("=" * 50)
+        detail_lines.append("图像信息")
+        detail_lines.append("=" * 50)
+        image_keys = ['rows', 'columns', 'pixel_spacing', 'slice_thickness',
+                      'window_center', 'window_width', 'rescale_slope', 
+                      'rescale_intercept', 'rescale_type']
+        for key in image_keys:
+            if key in metadata_dict:
+                label = key.replace('_', ' ').title()
+                detail_lines.append(f"{label}: {metadata_dict[key]}")
+        
+        detail_lines.append("")
+        detail_lines.append("=" * 50)
+        detail_lines.append("像素格式")
+        detail_lines.append("=" * 50)
+        pixel_keys = ['photometric_interpretation', 'bits_allocated', 
+                      'bits_stored', 'high_bit', 'pixel_representation']
+        for key in pixel_keys:
+            if key in metadata_dict:
+                label = key.replace('_', ' ').title()
+                detail_lines.append(f"{label}: {metadata_dict[key]}")
+        
+        if self.current_dicom_metadata.raw_tags:
+            detail_lines.append("")
+            detail_lines.append("=" * 50)
+            detail_lines.append("其他标签")
+            detail_lines.append("=" * 50)
+            for tag, value in self.current_dicom_metadata.raw_tags.items():
+                detail_lines.append(f"{tag}: {value}")
+        
+        detail_text.insert(tk.END, "\n".join(detail_lines))
+        detail_text.configure(state=tk.DISABLED)
+        
+        ttk.Button(metadata_window, text="关闭", 
+                  command=metadata_window.destroy).pack(pady=10)
     
     def _show_about(self):
         about_text = """
