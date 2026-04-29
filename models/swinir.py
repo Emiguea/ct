@@ -390,7 +390,7 @@ class SwinIR(nn.Module):
         
         x = self.conv_last(x)
         
-        return shortcut - x
+        return shortcut + x
 
 
 class SwinIRLight(nn.Module):
