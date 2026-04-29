@@ -25,7 +25,7 @@ logger = setup_logger("ct_app")
 class CTImageDenoiserApp:
     def __init__(self):
         self.root = tk.Tk()
-        self.root.title("CT/X-Ray 影像去噪系统 - DnCNN")
+        self.root.title("CT/X-Ray 影像去噪系统 - 多模型增强版")
         self.root.geometry("1400x900")
         self.root.minsize(1200, 800)
         
@@ -131,17 +131,27 @@ class CTImageDenoiserApp:
         
         self.method_var = tk.StringVar(value="dncnn")
         methods = [
-            ("DnCNN (深度学习)", "dncnn"),
-            ("高斯滤波", "gaussian"),
-            ("中值滤波", "median"),
-            ("双边滤波", "bilateral"),
-            ("非局部均值", "nlm")
+            ("深度学习方法:", ""),
+            ("  DnCNN - 基础去噪网络", "dncnn"),
+            ("  FFDNet - 噪声水平感知", "ffdnet"),
+            ("  CBDNet - 盲去噪(自动估计)", "cbdnet"),
+            ("  SwinIR - 全局注意力", "swinir"),
+            ("  NBNet - 条纹伪影去除", "nbnet"),
+            ("传统方法:", ""),
+            ("  高斯滤波", "gaussian"),
+            ("  中值滤波", "median"),
+            ("  双边滤波", "bilateral"),
+            ("  非局部均值", "nlm")
         ]
         
         for text, value in methods:
-            ttk.Radiobutton(method_frame, text=text, value=value, 
-                           variable=self.method_var,
-                           command=self._on_method_change).pack(anchor=tk.W)
+            if value == "":
+                label = ttk.Label(method_frame, text=text, style='Header.TLabel')
+                label.pack(anchor=tk.W, pady=(5, 0))
+            else:
+                ttk.Radiobutton(method_frame, text=text, value=value, 
+                               variable=self.method_var,
+                               command=self._on_method_change).pack(anchor=tk.W)
         
         row += 1
         
@@ -219,16 +229,106 @@ class CTImageDenoiserApp:
         method = self.method_var.get()
         
         if method == "dncnn":
-            ttk.Label(self.params_frame, text="DnCNN 参数:").pack(anchor=tk.W)
-            ttk.Label(self.params_frame, text="使用深度学习模型进行去噪", 
+            ttk.Label(self.params_frame, text="DnCNN 参数:", style='Header.TLabel').pack(anchor=tk.W)
+            ttk.Label(self.params_frame, text="基础深度学习去噪网络", 
+                     style='Info.TLabel').pack(anchor=tk.W)
+            ttk.Label(self.params_frame, text="适合: 通用噪声去除", 
                      style='Info.TLabel').pack(anchor=tk.W)
             
             self.pad_var = tk.BooleanVar(value=True)
             ttk.Checkbutton(self.params_frame, text="使用边缘填充", 
                            variable=self.pad_var).pack(anchor=tk.W, pady=5)
         
+        elif method == "ffdnet":
+            ttk.Label(self.params_frame, text="FFDNet 参数:", style='Header.TLabel').pack(anchor=tk.W)
+            ttk.Label(self.params_frame, text="噪声水平感知网络", 
+                     style='Info.TLabel').pack(anchor=tk.W)
+            ttk.Label(self.params_frame, text="特点: 单模型支持多种噪声水平", 
+                     style='Info.TLabel').pack(anchor=tk.W)
+            
+            self.pad_var = tk.BooleanVar(value=True)
+            ttk.Checkbutton(self.params_frame, text="使用边缘填充", 
+                           variable=self.pad_var).pack(anchor=tk.W, pady=5)
+            
+            ttk.Label(self.params_frame, text="噪声水平 Sigma (留空=自动估计):").pack(anchor=tk.W, pady=(5, 0))
+            self.ffdnet_sigma_var = tk.DoubleVar(value=0.0)
+            sigma_spin = ttk.Spinbox(self.params_frame, from_=0.0, to=100.0, increment=5.0,
+                                     textvariable=self.ffdnet_sigma_var, width=10)
+            sigma_spin.pack(anchor=tk.W)
+        
+        elif method == "cbdnet":
+            ttk.Label(self.params_frame, text="CBDNet 参数:", style='Header.TLabel').pack(anchor=tk.W)
+            ttk.Label(self.params_frame, text="盲去噪网络（含噪声估计）", 
+                     style='Info.TLabel').pack(anchor=tk.W)
+            ttk.Label(self.params_frame, text="特点: 自动估计噪声水平，无需手动设置", 
+                     style='Info.TLabel').pack(anchor=tk.W)
+            
+            self.pad_var = tk.BooleanVar(value=True)
+            ttk.Checkbutton(self.params_frame, text="使用边缘填充", 
+                           variable=self.pad_var).pack(anchor=tk.W, pady=5)
+            
+            ttk.Label(self.params_frame, text="处理未知噪声场景推荐", 
+                     style='Info.TLabel').pack(anchor=tk.W, pady=5)
+        
+        elif method == "swinir":
+            ttk.Label(self.params_frame, text="SwinIR 参数:", style='Header.TLabel').pack(anchor=tk.W)
+            ttk.Label(self.params_frame, text="全局注意力网络", 
+                     style='Info.TLabel').pack(anchor=tk.W)
+            ttk.Label(self.params_frame, text="特点: 大感受野，保留边缘细节", 
+                     style='Info.TLabel').pack(anchor=tk.W)
+            ttk.Label(self.params_frame, text="适合: 保留病灶边缘细节", 
+                     style='Info.TLabel').pack(anchor=tk.W)
+            
+            self.pad_var = tk.BooleanVar(value=True)
+            ttk.Checkbutton(self.params_frame, text="使用边缘填充", 
+                           variable=self.pad_var).pack(anchor=tk.W, pady=5)
+            
+            ttk.Label(self.params_frame, text="模型类型:").pack(anchor=tk.W, pady=(5, 0))
+            self.swinir_type_var = tk.StringVar(value="light")
+            swinir_types = [
+                ("轻量版 (light)", "light"),
+                ("标准版 (medium)", "medium"),
+                ("完整版 (full)", "full")
+            ]
+            for text, value in swinir_types:
+                ttk.Radiobutton(self.params_frame, text=text, value=value,
+                               variable=self.swinir_type_var).pack(anchor=tk.W)
+        
+        elif method == "nbnet":
+            ttk.Label(self.params_frame, text="NBNet 参数:", style='Header.TLabel').pack(anchor=tk.W)
+            ttk.Label(self.params_frame, text="条纹伪影去除网络", 
+                     style='Info.TLabel').pack(anchor=tk.W)
+            ttk.Label(self.params_frame, text="特点: 定向滤波处理CT条纹伪影", 
+                     style='Info.TLabel').pack(anchor=tk.W)
+            ttk.Label(self.params_frame, text="适合: CT影像条纹、环影去除", 
+                     style='Info.TLabel').pack(anchor=tk.W)
+            
+            self.pad_var = tk.BooleanVar(value=True)
+            ttk.Checkbutton(self.params_frame, text="使用边缘填充", 
+                           variable=self.pad_var).pack(anchor=tk.W, pady=5)
+            
+            ttk.Label(self.params_frame, text="模型类型:").pack(anchor=tk.W, pady=(5, 0))
+            self.nbnet_type_var = tk.StringVar(value="full")
+            nbnet_types = [
+                ("完整版 (full)", "full"),
+                ("轻量版 (light)", "light")
+            ]
+            for text, value in nbnet_types:
+                ttk.Radiobutton(self.params_frame, text=text, value=value,
+                               variable=self.nbnet_type_var).pack(anchor=tk.W)
+            
+            self.use_n2n_var = tk.BooleanVar(value=False)
+            ttk.Checkbutton(self.params_frame, text="使用N2N自监督增强", 
+                           variable=self.use_n2n_var).pack(anchor=tk.W, pady=5)
+            
+            ttk.Label(self.params_frame, text="N2N迭代次数:").pack(anchor=tk.W, pady=(5, 0))
+            self.n2n_iter_var = tk.IntVar(value=3)
+            n2n_spin = ttk.Spinbox(self.params_frame, from_=1, to=10, increment=1,
+                                  textvariable=self.n2n_iter_var, width=10)
+            n2n_spin.pack(anchor=tk.W)
+        
         elif method == "gaussian":
-            ttk.Label(self.params_frame, text="高斯滤波参数:").pack(anchor=tk.W)
+            ttk.Label(self.params_frame, text="高斯滤波参数:", style='Header.TLabel').pack(anchor=tk.W)
             
             ttk.Label(self.params_frame, text="卷积核大小 (奇数):").pack(anchor=tk.W, pady=(5, 0))
             self.gauss_kernel_var = tk.IntVar(value=5)
@@ -243,7 +343,7 @@ class CTImageDenoiserApp:
             sigma_spin.pack(anchor=tk.W)
         
         elif method == "median":
-            ttk.Label(self.params_frame, text="中值滤波参数:").pack(anchor=tk.W)
+            ttk.Label(self.params_frame, text="中值滤波参数:", style='Header.TLabel').pack(anchor=tk.W)
             
             ttk.Label(self.params_frame, text="卷积核大小 (奇数):").pack(anchor=tk.W, pady=(5, 0))
             self.median_kernel_var = tk.IntVar(value=5)
@@ -252,7 +352,7 @@ class CTImageDenoiserApp:
             median_spin.pack(anchor=tk.W)
         
         elif method == "bilateral":
-            ttk.Label(self.params_frame, text="双边滤波参数:").pack(anchor=tk.W)
+            ttk.Label(self.params_frame, text="双边滤波参数:", style='Header.TLabel').pack(anchor=tk.W)
             
             ttk.Label(self.params_frame, text="直径 d:").pack(anchor=tk.W, pady=(5, 0))
             self.bilat_d_var = tk.IntVar(value=9)
@@ -273,7 +373,7 @@ class CTImageDenoiserApp:
             sigma_s_spin.pack(anchor=tk.W)
         
         elif method == "nlm":
-            ttk.Label(self.params_frame, text="非局部均值参数:").pack(anchor=tk.W)
+            ttk.Label(self.params_frame, text="非局部均值参数:", style='Header.TLabel').pack(anchor=tk.W)
             
             ttk.Label(self.params_frame, text="滤波强度 h:").pack(anchor=tk.W, pady=(5, 0))
             self.nlm_h_var = tk.DoubleVar(value=10)
@@ -422,6 +522,29 @@ class CTImageDenoiserApp:
             params['h'] = self.nlm_h_var.get()
             params['template_window_size'] = self.nlm_template_var.get()
             params['search_window_size'] = self.nlm_search_var.get()
+        
+        elif method == "ffdnet":
+            params['use_padding'] = self.pad_var.get()
+            sigma = self.ffdnet_sigma_var.get()
+            if sigma > 0:
+                params['sigma'] = sigma
+        
+        elif method == "cbdnet":
+            params['use_padding'] = self.pad_var.get()
+        
+        elif method == "swinir":
+            params['use_padding'] = self.pad_var.get()
+            if hasattr(self, 'swinir_type_var'):
+                params['swinir_model_type'] = self.swinir_type_var.get()
+        
+        elif method == "nbnet":
+            params['use_padding'] = self.pad_var.get()
+            if hasattr(self, 'nbnet_type_var'):
+                params['nbnet_model_type'] = self.nbnet_type_var.get()
+            if hasattr(self, 'use_n2n_var'):
+                params['use_n2n'] = self.use_n2n_var.get()
+            if hasattr(self, 'n2n_iter_var'):
+                params['n2n_iterations'] = self.n2n_iter_var.get()
         
         return params
     
@@ -836,20 +959,34 @@ class CTImageDenoiserApp:
     def _show_about(self):
         about_text = """
 CT/X-Ray 影像去噪系统
-版本: 1.0
+版本: 2.0 多模型增强版
 
 基于 Python + PyTorch 构建
-采用 DnCNN 深度学习网络进行噪声抑制
-支持低剂量 CT、X光等医学影像去噪
+支持多种深度学习去噪网络
+适用于低剂量 CT、X光等医学影像去噪
+
+深度学习模型:
+• DnCNN - 基础深度学习去噪网络
+• FFDNet - 噪声水平感知网络（单模型支持多种噪声）
+• CBDNet - 盲去噪网络（自动估计噪声水平）
+• SwinIR - 全局注意力网络（大感受野，保留边缘细节）
+• NBNet - 条纹伪影去除网络（CT条纹/环影专用）
+• N2N - 自监督增强模式（无需干净标签训练）
+
+传统滤波方法:
+• 高斯滤波
+• 中值滤波
+• 双边滤波
+• 非局部均值 (NLM)
 
 功能特性:
-• DnCNN 深度学习去噪
-• 传统滤波方法对比 (高斯/中值/双边/NLM)
+• 多模型对比
 • 边缘锐化增强
 • 对比度增强 (CLAHE)
 • 前后分屏对比
 • 参数回溯
 • 处理记录留存 (SQLite)
+• DICOM 影像支持
 
 技术栈:
 • Python 3.x

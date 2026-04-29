@@ -1,10 +1,14 @@
 import time
 import numpy as np
 from pathlib import Path
-from typing import Optional, Dict, Any, Tuple
+from typing import Optional, Dict, Any, Tuple, Union
 import torch
 
 from models.dncnn import DnCNNInference
+from models.ffdnet import FFDNetInference
+from models.cbdnet import CBDNetInference
+from models.swinir import SwinIRInference
+from models.nbnet import NBNetInference, N2NSelfSupervisedWrapper
 from utils.preprocessing import (
     ImageLoader,
     TraditionalFilters,
@@ -25,34 +29,155 @@ from utils.database import DatabaseManager, ProcessingMethod
 logger = setup_logger("ct_denoiser")
 
 
+ModelInferenceType = Union[
+    DnCNNInference, 
+    FFDNetInference, 
+    CBDNetInference, 
+    SwinIRInference, 
+    NBNetInference
+]
+
+
+DEEP_LEARNING_METHODS = ['dncnn', 'ffdnet', 'cbdnet', 'swinir', 'nbnet']
+TRADITIONAL_METHODS = ['gaussian', 'median', 'bilateral', 'nlm']
+ALL_METHODS = DEEP_LEARNING_METHODS + TRADITIONAL_METHODS
+
+
+class ModelFactory:
+    @staticmethod
+    def create_model(
+        method: str,
+        model_path: Optional[str] = None,
+        device: str = "cuda",
+        config: Optional[Dict[str, Any]] = None
+    ) -> ModelInferenceType:
+        config = config or {}
+        
+        if method == "dncnn":
+            return DnCNNInference(
+                model_path=model_path,
+                device=device,
+                in_channels=config.get('in_channels', 1),
+                out_channels=config.get('out_channels', 1),
+                num_layers=config.get('dncnn_num_layers', 17),
+                features=config.get('dncnn_features', 64)
+            )
+        
+        elif method == "ffdnet":
+            return FFDNetInference(
+                model_path=model_path,
+                device=device,
+                in_channels=config.get('in_channels', 1),
+                out_channels=config.get('out_channels', 1),
+                num_layers=config.get('ffdnet_num_layers', 17),
+                features=config.get('ffdnet_features', 64),
+                downsample=config.get('ffdnet_downsample', 2),
+                sigma=config.get('ffdnet_sigma', 25.0)
+            )
+        
+        elif method == "cbdnet":
+            return CBDNetInference(
+                model_path=model_path,
+                device=device,
+                in_channels=config.get('in_channels', 1),
+                out_channels=config.get('out_channels', 1),
+                denoise_features=config.get('cbdnet_denoise_features', 64),
+                denoise_layers=config.get('cbdnet_denoise_layers', 17),
+                estimate_features=config.get('cbdnet_estimate_features', 64),
+                estimate_layers=config.get('cbdnet_estimate_layers', 5)
+            )
+        
+        elif method == "swinir":
+            return SwinIRInference(
+                model_path=model_path,
+                device=device,
+                in_channels=config.get('in_channels', 1),
+                out_channels=config.get('out_channels', 1),
+                model_type=config.get('swinir_model_type', 'light'),
+                img_size=config.get('swinir_img_size', 128)
+            )
+        
+        elif method == "nbnet":
+            return NBNetInference(
+                model_path=model_path,
+                device=device,
+                in_channels=config.get('in_channels', 1),
+                out_channels=config.get('out_channels', 1),
+                model_type=config.get('nbnet_model_type', 'full'),
+                features=config.get('nbnet_features', 64),
+                num_blocks=config.get('nbnet_num_blocks', 8)
+            )
+        
+        else:
+            raise ValueError(f"Unknown model type: {method}")
+
+
 class DenoisingPipeline:
     def __init__(
         self,
         model_path: Optional[str] = None,
         device: str = "cuda",
-        db_path: Optional[str] = None
+        db_path: Optional[str] = None,
+        default_method: str = "dncnn",
+        config: Optional[Dict[str, Any]] = None
     ):
         self.model_path = model_path
         self.device = device
+        self.default_method = default_method
+        self.config = config or {}
         
-        self.denoiser: Optional[DnCNNInference] = None
+        self.denoisers: Dict[str, ModelInferenceType] = {}
         self.db_manager: Optional[DatabaseManager] = None
         
         if db_path:
             self.db_manager = DatabaseManager(db_path)
         
-        self._init_model()
+        self._init_default_model()
     
-    def _init_model(self):
+    def _init_default_model(self):
+        if self.default_method in DEEP_LEARNING_METHODS:
+            try:
+                self.denoisers[self.default_method] = ModelFactory.create_model(
+                    method=self.default_method,
+                    model_path=self.model_path,
+                    device=self.device,
+                    config=self.config
+                )
+                logger.info(f"Default model ({self.default_method}) initialized on {self.device}")
+            except Exception as e:
+                logger.warning(f"Failed to initialize default model ({self.default_method}): {e}")
+                logger.warning("Traditional methods will still be available")
+    
+    def get_or_create_denoiser(self, method: str) -> Optional[ModelInferenceType]:
+        if method not in DEEP_LEARNING_METHODS:
+            return None
+        
+        if method in self.denoisers:
+            return self.denoisers[method]
+        
         try:
-            self.denoiser = DnCNNInference(
-                model_path=self.model_path,
-                device=self.device
+            model_path = self._get_model_path_for_method(method)
+            denoiser = ModelFactory.create_model(
+                method=method,
+                model_path=model_path,
+                device=self.device,
+                config=self.config
             )
-            logger.info(f"DnCNN model initialized on {self.device}")
+            self.denoisers[method] = denoiser
+            logger.info(f"Model ({method}) initialized on {self.device}")
+            return denoiser
         except Exception as e:
-            logger.warning(f"Failed to initialize DnCNN model: {e}")
-            logger.warning("Traditional methods will still be available")
+            logger.warning(f"Failed to initialize model ({method}): {e}")
+            return None
+    
+    def _get_model_path_for_method(self, method: str) -> Optional[str]:
+        if self.model_path:
+            return self.model_path
+        
+        if self.config and 'model_paths' in self.config:
+            return self.config['model_paths'].get(method)
+        
+        return None
     
     def process_image(
         self,
@@ -91,6 +216,14 @@ class DenoisingPipeline:
         
         if method == "dncnn":
             denoised, metrics = self._denoise_dncnn(preprocessed, **kwargs)
+        elif method == "ffdnet":
+            denoised, metrics = self._denoise_ffdnet(preprocessed, noise_level, **kwargs)
+        elif method == "cbdnet":
+            denoised, metrics = self._denoise_cbdnet(preprocessed, **kwargs)
+        elif method == "swinir":
+            denoised, metrics = self._denoise_swinir(preprocessed, **kwargs)
+        elif method == "nbnet":
+            denoised, metrics = self._denoise_nbnet(preprocessed, **kwargs)
         elif method == "gaussian":
             denoised = TraditionalFilters.gaussian_filter(
                 preprocessed,
@@ -214,15 +347,118 @@ class DenoisingPipeline:
         use_padding: bool = True,
         **kwargs
     ) -> Tuple[np.ndarray, Dict[str, Any]]:
-        if self.denoiser is None:
+        denoiser = self.get_or_create_denoiser("dncnn")
+        if denoiser is None:
             raise RuntimeError("DnCNN model is not initialized")
         
         torch_image = numpy_to_torch(image)
         
         if use_padding:
-            output, metrics = self.denoiser.denoise_with_padding(torch_image)
+            output, metrics = denoiser.denoise_with_padding(torch_image)
         else:
-            output, metrics = self.denoiser.denoise(torch_image)
+            output, metrics = denoiser.denoise(torch_image)
+        
+        denoised_np = torch_to_numpy(output)
+        
+        return denoised_np, metrics
+    
+    def _denoise_ffdnet(
+        self,
+        image: np.ndarray,
+        noise_level: float,
+        use_padding: bool = True,
+        sigma: Optional[float] = None,
+        **kwargs
+    ) -> Tuple[np.ndarray, Dict[str, Any]]:
+        denoiser = self.get_or_create_denoiser("ffdnet")
+        if denoiser is None:
+            raise RuntimeError("FFDNet model is not initialized")
+        
+        if sigma is None:
+            sigma = noise_level * 255.0
+        
+        torch_image = numpy_to_torch(image)
+        
+        if use_padding:
+            output, metrics = denoiser.denoise_with_padding(torch_image, sigma=sigma)
+        else:
+            output, metrics = denoiser.denoise(torch_image, sigma=sigma)
+        
+        denoised_np = torch_to_numpy(output)
+        
+        return denoised_np, metrics
+    
+    def _denoise_cbdnet(
+        self,
+        image: np.ndarray,
+        use_padding: bool = True,
+        **kwargs
+    ) -> Tuple[np.ndarray, Dict[str, Any]]:
+        denoiser = self.get_or_create_denoiser("cbdnet")
+        if denoiser is None:
+            raise RuntimeError("CBDNet model is not initialized")
+        
+        torch_image = numpy_to_torch(image)
+        
+        if use_padding:
+            output, metrics = denoiser.denoise_with_padding(torch_image)
+        else:
+            output, metrics = denoiser.denoise(torch_image)
+        
+        denoised_np = torch_to_numpy(output)
+        
+        return denoised_np, metrics
+    
+    def _denoise_swinir(
+        self,
+        image: np.ndarray,
+        use_padding: bool = True,
+        **kwargs
+    ) -> Tuple[np.ndarray, Dict[str, Any]]:
+        denoiser = self.get_or_create_denoiser("swinir")
+        if denoiser is None:
+            raise RuntimeError("SwinIR model is not initialized")
+        
+        torch_image = numpy_to_torch(image)
+        
+        if use_padding:
+            output, metrics = denoiser.denoise_with_padding(torch_image, pad_size=8)
+        else:
+            output, metrics = denoiser.denoise(torch_image)
+        
+        denoised_np = torch_to_numpy(output)
+        
+        return denoised_np, metrics
+    
+    def _denoise_nbnet(
+        self,
+        image: np.ndarray,
+        use_padding: bool = True,
+        use_n2n: bool = False,
+        n2n_iterations: int = 3,
+        n2n_noise_std: float = 0.05,
+        **kwargs
+    ) -> Tuple[np.ndarray, Dict[str, Any]]:
+        denoiser = self.get_or_create_denoiser("nbnet")
+        if denoiser is None:
+            raise RuntimeError("NBNet model is not initialized")
+        
+        torch_image = numpy_to_torch(image)
+        
+        if use_n2n:
+            n2n_wrapper = N2NSelfSupervisedWrapper(denoiser.model, device=self.device)
+            output, metrics = n2n_wrapper.self_supervised_denoise(
+                torch_image,
+                num_iterations=n2n_iterations,
+                noise_std=n2n_noise_std
+            )
+            if use_padding:
+                pass
+        else:
+            if use_padding:
+                output, metrics = denoiser.denoise_with_padding(torch_image, pad_size=8)
+            else:
+                output, metrics = denoiser.denoise(torch_image)
         
         denoised_np = torch_to_numpy(output)
         
@@ -236,7 +472,7 @@ class DenoisingPipeline:
         **kwargs
     ) -> Dict[str, Dict[str, Any]]:
         if methods is None:
-            methods = ['dncnn', 'gaussian', 'median', 'bilateral', 'nlm']
+            methods = ['dncnn', 'ffdnet', 'cbdnet', 'swinir', 'nbnet', 'gaussian', 'median', 'bilateral', 'nlm']
         
         results = {}
         
@@ -256,6 +492,20 @@ class DenoisingPipeline:
                 results[method] = {'error': str(e)}
         
         return results
+    
+    def get_available_methods(self) -> Dict[str, str]:
+        method_descriptions = {
+            'dncnn': 'DnCNN - 基础深度学习去噪网络',
+            'ffdnet': 'FFDNet - 噪声水平感知网络（支持多种噪声）',
+            'cbdnet': 'CBDNet - 盲去噪网络（自动估计噪声）',
+            'swinir': 'SwinIR - 全局注意力网络（保留边缘细节）',
+            'nbnet': 'NBNet - 条纹伪影去除网络（CT专用）',
+            'gaussian': '高斯滤波 - 传统方法',
+            'median': '中值滤波 - 传统方法',
+            'bilateral': '双边滤波 - 传统方法',
+            'nlm': '非局部均值 - 传统方法'
+        }
+        return method_descriptions
     
     def get_processing_history(
         self,
@@ -289,6 +539,10 @@ class DenoisingPipeline:
         record = self.db_manager.get_record(record_id)
         if record is None:
             logger.warning(f"Record not found: {record_id}")
+            return None
+        
+        return record.parameters
+Record not found: {record_id}")
             return None
         
         return record.parameters
